@@ -639,7 +639,7 @@ async function startServer() {
         ticketExportCache.delete(key);
       }
     }
-    while (ticketExportCache.size >= 100) {
+    while (ticketExportCache.size >= 250) {
       const oldestKey = ticketExportCache.keys().next().value;
       if (!oldestKey) break;
       ticketExportCache.delete(oldestKey);
@@ -682,7 +682,7 @@ async function startServer() {
     ticketExportCache.set(token, {
       buffer,
       filename: safeFilename,
-      expiresAt: Date.now() + 5 * 60 * 1000,
+      expiresAt: Date.now() + 30 * 60 * 1000,
     });
 
     res.status(201).json({

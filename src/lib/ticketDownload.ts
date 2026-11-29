@@ -135,6 +135,53 @@ function drawSteeringWheelIcon(ctx: CanvasRenderingContext2D, cx: number, cy: nu
   ctx.restore();
 }
 
+interface PreparedTicketExport {
+  httpUrl: string | null;
+  blobUrl: string | null;
+  dataUrl: string;
+  filename: string;
+  expiresAt: number;
+}
+
+const preparedTicketExports = new Map<string, PreparedTicketExport>();
+const inFlightPreparations = new Map<string, Promise<PreparedTicketExport | null>>();
+
+function getTicketCacheKey(
+  booking: Booking,
+  organizationName: string,
+  paymentMeta?: TicketPaymentMeta | null
+): string {
+  const method = booking.payment_method || paymentMeta?.method || '';
+  const ref = booking.trx_id || paymentMeta?.reference || '';
+  return [
+    booking.id,
+    booking.status,
+    booking.selected_seats.join(','),
+    organizationName,
+    method,
+    ref,
+  ].join('|');
+}
+
+function getTicketFilename(booking: Booking): string {
+  const shortTicketId = formatShortTicketId(booking.id);
+  const cleanId = shortTicketId.replace('#', '').toLowerCase();
+  return `desh-travels-ticket-${cleanId}.png`;
+}
+
+function isLikelyWebView(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isHttp =
+    window.location.protocol === 'http:' || window.location.protocol === 'https:';
+  return (
+    !isHttp ||
+    /; wv\)/i.test(ua) ||
+    /\bWebView\b/i.test(ua) ||
+    (/Android/i.test(ua) && /Version\/\d/i.test(ua))
+  );
+}
+
 function clickDownloadAnchor(href: string, filename: string, revokeAfter = false): void {
   const link = document.createElement('a');
   link.href = href;
@@ -145,7 +192,7 @@ function clickDownloadAnchor(href: string, filename: string, revokeAfter = false
   link.click();
   document.body.removeChild(link);
   if (revokeAfter) {
-    window.setTimeout(() => URL.revokeObjectURL(href), 15000);
+    window.setTimeout(() => URL.revokeObjectURL(href), 20000);
   }
 }
 
@@ -160,7 +207,7 @@ async function resolveHttpAttachmentDownloadUrl(
   for (const candidateUrl of candidates) {
     try {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = controller ? window.setTimeout(() => controller.abort(), 4000) : null;
+      const timer = controller ? window.setTimeout(() => controller.abort(), 3500) : null;
 
       const response = await fetch(candidateUrl, {
         method: 'POST',
@@ -194,58 +241,11 @@ async function resolveHttpAttachmentDownloadUrl(
   return null;
 }
 
-async function triggerDirectPngDownload(
-  canvas: HTMLCanvasElement,
-  filename: string
-): Promise<boolean> {
-  let dataUrl = '';
-  try {
-    dataUrl = canvas.toDataURL('image/png');
-  } catch {
-    dataUrl = '';
-  }
-
-  // 1. Primary WebView & Browser Path: Serve PNG over a real HTTP(S) URL with
-  // Content-Disposition: attachment so Android WebView's DownloadManager saves
-  // directly to Downloads / Gallery instead of opening the "Share 1 photo" picker.
-  if (dataUrl.startsWith('data:image/png;base64,')) {
-    const httpDownloadUrl = await resolveHttpAttachmentDownloadUrl(dataUrl, filename);
-    if (httpDownloadUrl) {
-      clickDownloadAnchor(httpDownloadUrl, filename, false);
-      return true;
-    }
-  }
-
-  // 2. Clean Direct Fallback (never invokes navigator.share)
-  if (typeof canvas.toBlob === 'function') {
-    const blob = await new Promise<Blob | null>((resolve) => {
-      try {
-        canvas.toBlob((result) => resolve(result), 'image/png');
-      } catch {
-        resolve(null);
-      }
-    });
-
-    if (blob) {
-      const objectUrl = URL.createObjectURL(blob);
-      clickDownloadAnchor(objectUrl, filename, true);
-      return true;
-    }
-  }
-
-  if (dataUrl) {
-    clickDownloadAnchor(dataUrl, filename, false);
-    return true;
-  }
-
-  return false;
-}
-
-async function renderAndDownloadTicket(
+function renderTicketCanvas(
   booking: Booking,
   organizationName: string,
   paymentMeta?: TicketPaymentMeta | null
-): Promise<boolean> {
+): HTMLCanvasElement | null {
   const storedMeta = paymentMeta ?? getTicketPaymentMeta(booking.id);
   const meta: TicketPaymentMeta | null =
     booking.payment_method || booking.trx_id
@@ -257,15 +257,14 @@ async function renderAndDownloadTicket(
 
   const logicalW = 1260;
   const logicalH = 740;
-  const exportScale = 3; // High-resolution 3780x2220 PNG for crisp gallery saving & printing
+  const exportScale = 2.5; // High-resolution 3150x1850 PNG for instant encoding & crisp gallery saving
 
   const canvas = document.createElement('canvas');
-  canvas.width = logicalW * exportScale;
-  canvas.height = logicalH * exportScale;
+  canvas.width = Math.round(logicalW * exportScale);
+  canvas.height = Math.round(logicalH * exportScale);
   const ctx = canvas.getContext('2d');
   if (!ctx) {
-    window.print();
-    return false;
+    return null;
   }
 
   ctx.scale(exportScale, exportScale);
@@ -743,21 +742,143 @@ async function renderAndDownloadTicket(
   );
   ctx.textAlign = 'left';
 
-  const cleanId = shortTicketId.replace('#', '').toLowerCase();
-  return triggerDirectPngDownload(canvas, `desh-travels-ticket-${cleanId}.png`);
+  return canvas;
 }
 
-export async function downloadTicketPng(
+export function prewarmTicketExport(
   booking: Booking,
   organizationName: string,
   paymentMeta?: TicketPaymentMeta | null
-): Promise<boolean> {
-  if (typeof document !== 'undefined' && document.fonts && document.fonts.status !== 'loaded') {
-    await Promise.race([
-      document.fonts.ready,
-      new Promise<void>((resolve) => window.setTimeout(resolve, 200)),
-    ]);
+): Promise<PreparedTicketExport | null> {
+  if (typeof document === 'undefined' || booking.status !== 'confirmed') {
+    return Promise.resolve(null);
   }
 
-  return renderAndDownloadTicket(booking, organizationName, paymentMeta);
+  const key = getTicketCacheKey(booking, organizationName, paymentMeta);
+  const existing = preparedTicketExports.get(key);
+  if (existing && Date.now() < existing.expiresAt) {
+    return Promise.resolve(existing);
+  }
+
+  const pending = inFlightPreparations.get(key);
+  if (pending) return pending;
+
+  const task = (async (): Promise<PreparedTicketExport | null> => {
+    try {
+      if (document.fonts && document.fonts.status !== 'loaded') {
+        await Promise.race([
+          document.fonts.ready,
+          new Promise<void>((resolve) => window.setTimeout(resolve, 250)),
+        ]);
+      }
+
+      const canvas = renderTicketCanvas(booking, organizationName, paymentMeta);
+      if (!canvas) return null;
+
+      const filename = getTicketFilename(booking);
+      const dataUrl = canvas.toDataURL('image/png');
+
+      let blobUrl: string | null = null;
+      if (typeof canvas.toBlob === 'function') {
+        const blob = await new Promise<Blob | null>((resolve) => {
+          try {
+            canvas.toBlob((res) => resolve(res), 'image/png');
+          } catch {
+            resolve(null);
+          }
+        });
+        if (blob) {
+          blobUrl = URL.createObjectURL(blob);
+        }
+      }
+
+      const httpUrl = dataUrl.startsWith('data:image/png;base64,')
+        ? await resolveHttpAttachmentDownloadUrl(dataUrl, filename)
+        : null;
+
+      const prepared: PreparedTicketExport = {
+        httpUrl,
+        blobUrl,
+        dataUrl,
+        filename,
+        expiresAt: Date.now() + 25 * 60 * 1000,
+      };
+      preparedTicketExports.set(key, prepared);
+      return prepared;
+    } catch {
+      return null;
+    } finally {
+      inFlightPreparations.delete(key);
+    }
+  })();
+
+  inFlightPreparations.set(key, task);
+  return task;
+}
+
+export function downloadTicketPng(
+  booking: Booking,
+  organizationName: string,
+  paymentMeta?: TicketPaymentMeta | null
+): boolean {
+  const key = getTicketCacheKey(booking, organizationName, paymentMeta);
+  const filename = getTicketFilename(booking);
+  const cached = preparedTicketExports.get(key);
+
+  // 1. Instant 0ms synchronous download if already pre-warmed (works seamlessly in Android WebView & all browsers)
+  if (cached && Date.now() < cached.expiresAt) {
+    if (cached.httpUrl) {
+      clickDownloadAnchor(cached.httpUrl, cached.filename, false);
+      return true;
+    }
+    if (!isLikelyWebView() && cached.blobUrl) {
+      clickDownloadAnchor(cached.blobUrl, cached.filename, false);
+      return true;
+    }
+  }
+
+  // 2. Standard browsers when tapped before pre-warm completes: immediate synchronous blob/data download
+  if (!isLikelyWebView()) {
+    const canvas = renderTicketCanvas(booking, organizationName, paymentMeta);
+    if (!canvas) {
+      window.print();
+      return false;
+    }
+
+    if (typeof canvas.toBlob === 'function') {
+      canvas.toBlob((blob) => {
+        if (blob) {
+          const objectUrl = URL.createObjectURL(blob);
+          clickDownloadAnchor(objectUrl, filename, true);
+        } else {
+          clickDownloadAnchor(canvas.toDataURL('image/png'), filename, false);
+        }
+      }, 'image/png');
+    } else {
+      clickDownloadAnchor(canvas.toDataURL('image/png'), filename, false);
+    }
+
+    // Background-warm HTTP URL for any repeat click
+    void prewarmTicketExport(booking, organizationName, paymentMeta);
+    return true;
+  }
+
+  // 3. Android WebView tapped before pre-warm completed: finish pre-warm & trigger HTTP attachment URL
+  // (Falls back to blob/data URL if offline, NEVER invokes navigator.share)
+  void prewarmTicketExport(booking, organizationName, paymentMeta).then((prepared) => {
+    if (prepared?.httpUrl) {
+      clickDownloadAnchor(prepared.httpUrl, prepared.filename, false);
+    } else if (prepared?.blobUrl) {
+      clickDownloadAnchor(prepared.blobUrl, prepared.filename, false);
+    } else if (prepared?.dataUrl) {
+      clickDownloadAnchor(prepared.dataUrl, prepared.filename, false);
+    } else {
+      const canvas = renderTicketCanvas(booking, organizationName, paymentMeta);
+      if (canvas) {
+        clickDownloadAnchor(canvas.toDataURL('image/png'), filename, false);
+      }
+    }
+  });
+
+  return true;
 }

@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { CheckCircle2, DoorOpen, MapPin, ShieldCheck } from 'lucide-react';
 import {
   formatBanglaDateTime,
@@ -6,7 +6,7 @@ import {
   formatBDT,
   formatShortTicketId,
 } from '../lib/format';
-import type { TicketPaymentMeta } from '../lib/ticketDownload';
+import { prewarmTicketExport, type TicketPaymentMeta } from '../lib/ticketDownload';
 import {
   buildTicketSeatLayout,
   getCoachVisualProfile,
@@ -47,6 +47,12 @@ export function ConfirmedETicketCard({
   );
 
   const isConfirmed = booking.status === 'confirmed';
+
+  useEffect(() => {
+    if (isConfirmed) {
+      void prewarmTicketExport(booking, organizationName, paymentMeta);
+    }
+  }, [isConfirmed, booking, organizationName, paymentMeta]);
   const statusLabel = isConfirmed
     ? 'অনুমোদিত / Confirmed'
     : booking.status === 'cancelled'
