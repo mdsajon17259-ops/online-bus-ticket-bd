@@ -17,6 +17,7 @@ import {
   Printer,
   RefreshCw,
   Search,
+  Share2,
   ShieldCheck,
   Ticket,
   TrainFront,
@@ -27,6 +28,7 @@ import {
   createBooking,
   extractErrorMessage,
   fetchCounters,
+  fetchMyBookings,
   fetchTripSeats,
   fetchTrips,
   lookupBookings,
@@ -39,9 +41,16 @@ import {
   formatShortTicketId,
 } from '../lib/format';
 import {
+  getSavedTickets,
+  saveTicketToMyTickets,
+  saveTicketsToMyTickets,
+} from '../lib/myTickets';
+import {
   downloadTicketPng,
   getTicketPaymentMeta,
+  printTicket,
   saveTicketPaymentMeta,
+  shareTicket,
   type TicketPaymentMeta,
 } from '../lib/ticketDownload';
 import { useApp } from '../context/AppContext';
@@ -73,7 +82,7 @@ function parseCombinedRouteQuery(raw: string): { from?: string; to?: string; tex
 }
 
 export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
-  const { settings, setActivePanel, passengerView, setPassengerView } = useApp();
+  const { settings, user, setActivePanel, passengerView, setPassengerView } = useApp();
   const [homeLogoError, setHomeLogoError] = useState(false);
 
   // Search filters (Bus View)
@@ -122,13 +131,47 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupError, setLookupError] = useState('');
   const [slipBooking, setSlipBooking] = useState<Booking | null>(null);
-  const [downloadToastKey, setDownloadToastKey] = useState<number>(0);
+  const [savedTickets, setSavedTickets] = useState<Booking[]>(() => getSavedTickets());
+  const [syncingSavedTickets, setSyncingSavedTickets] = useState(false);
+  const [sharingBookingId, setSharingBookingId] = useState<string | null>(null);
+  const [statusToast, setStatusToast] = useState<{ key: number; message: string } | null>(null);
 
   useEffect(() => {
-    if (downloadToastKey === 0) return;
-    const timer = window.setTimeout(() => setDownloadToastKey(0), 4500);
+    if (!statusToast) return;
+    const timer = window.setTimeout(() => setStatusToast(null), 4500);
     return () => window.clearTimeout(timer);
-  }, [downloadToastKey]);
+  }, [statusToast]);
+
+  const showStatusToast = useCallback((message: string) => {
+    setStatusToast({ key: Date.now(), message });
+  }, []);
+
+  const syncSavedTickets = useCallback(async (showSpinner = false) => {
+    const current = getSavedTickets();
+    setSavedTickets(current);
+    if (current.length === 0 && !user) return;
+    if (showSpinner) setSyncingSavedTickets(true);
+    try {
+      const targetIds = current.slice(0, 8).map((b) => b.id);
+      const [idResponses, accountBookings] = await Promise.all([
+        Promise.all(targetIds.map((id) => lookupBookings(id).catch(() => [] as Booking[]))),
+        user ? fetchMyBookings().catch(() => [] as Booking[]) : Promise.resolve([] as Booking[]),
+      ]);
+      const refreshed = [...idResponses.flat(), ...accountBookings];
+      if (refreshed.length > 0) {
+        const merged = saveTicketsToMyTickets(refreshed);
+        setSavedTickets(merged);
+      }
+    } finally {
+      if (showSpinner) setSyncingSavedTickets(false);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (mode === 'lookup') {
+      void syncSavedTickets(false);
+    }
+  }, [mode, syncSavedTickets]);
 
   const handleDirectTicketDownload = (
     targetBooking: Booking,
@@ -140,7 +183,30 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
       meta
     );
     if (started) {
-      setDownloadToastKey(Date.now());
+      showStatusToast('টিকিট ডাউনলোড শুরু হয়েছে — টিকিট গ্যালারি বা ডাউনলোড ফোল্ডারে সেভ হবে।');
+    }
+  };
+
+  const handleDirectTicketShare = async (
+    targetBooking: Booking,
+    meta?: TicketPaymentMeta | null
+  ) => {
+    if (sharingBookingId === targetBooking.id) return;
+    setSharingBookingId(targetBooking.id);
+    showStatusToast('শেয়ার মেনু খোলা হচ্ছে...');
+    try {
+      const result = await shareTicket(
+        targetBooking,
+        settings.organization_name,
+        meta
+      );
+      if (result.status === 'cancelled') {
+        setStatusToast(null);
+      } else if (result.message) {
+        showStatusToast(result.message);
+      }
+    } finally {
+      setSharingBookingId(null);
     }
   };
 
@@ -428,6 +494,7 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
         reference: finalTrxId,
       };
       saveTicketPaymentMeta(booking.id, payMeta);
+      setSavedTickets(saveTicketToMyTickets(booking));
       setConfirmedPaymentMeta(payMeta);
       setConfirmedReceipt(booking);
       setSelectedSeats([]);
@@ -465,10 +532,12 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
       const results = await lookupBookings(confirmedReceipt.id);
       const updated = results.find((r) => r.id === confirmedReceipt.id);
       if (updated) {
-        setConfirmedReceipt({
+        const mergedBooking: Booking = {
           ...updated,
           trip: updated.trip || confirmedReceipt.trip,
-        });
+        };
+        setConfirmedReceipt(mergedBooking);
+        setSavedTickets(saveTicketToMyTickets(mergedBooking));
       }
     } catch {
       // Keep current receipt if refresh fails transiently
@@ -485,6 +554,9 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
     try {
       const data = await lookupBookings(lookupQuery.trim());
       setLookupResults(data);
+      if (data.length > 0) {
+        setSavedTickets(saveTicketsToMyTickets(data));
+      }
     } catch (err) {
       setLookupError(extractErrorMessage(err, 'টিকেট খোঁজা সম্ভব হয়নি'));
     } finally {
@@ -505,6 +577,8 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
     const telHref = `tel:${counterPhone.replace(/[^0-9+]/g, '') || counterPhone}`;
 
     if (b.status === 'confirmed') {
+      const isSharingThis = sharingBookingId === b.id;
+
       return (
         <div key={b.id} className="space-y-3">
           <ConfirmedETicketCard
@@ -513,14 +587,31 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
             organizationLogoUrl={settings.organization_logo_url}
             paymentMeta={effectivePayMeta}
           />
-          <div className="flex flex-wrap items-center justify-end gap-2">
+          <div className="no-print flex flex-wrap items-center justify-end gap-2">
             <button
               type="button"
               onClick={() => handleDirectTicketDownload(b, effectivePayMeta)}
               className="min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg inline-flex items-center gap-1.5 transition-colors"
             >
               <Download className="w-4 h-4" aria-hidden="true" />
-              <span>টিকিট ডাউনলোড করুন (Download Ticket)</span>
+              <span>টিকিট ডাউনলোড করুন (PNG)</span>
+            </button>
+            <button
+              type="button"
+              disabled={isSharingThis}
+              onClick={() => handleDirectTicketShare(b, effectivePayMeta)}
+              className="min-h-[44px] px-4 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 disabled:opacity-60 rounded-lg inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Share2 className="w-4 h-4" aria-hidden="true" />
+              <span>{isSharingThis ? 'শেয়ার হচ্ছে...' : 'শেয়ার টিকিট (Share Ticket)'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => printTicket(b.id)}
+              className="min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Printer className="w-4 h-4" aria-hidden="true" />
+              <span>প্রিন্ট / PDF</span>
             </button>
             <button
               type="button"
@@ -528,7 +619,7 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
               className="min-h-[44px] px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg inline-flex items-center gap-1.5 transition-colors"
             >
               <FileText className="w-4 h-4" aria-hidden="true" />
-              <span>টিকিট স্লিপ</span>
+              <span>পূর্ণ স্ক্রিনে দেখুন</span>
             </button>
           </div>
         </div>
@@ -631,21 +722,37 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
     );
   };
 
+  const renderFloatingToast = () =>
+    statusToast ? (
+      <div
+        key={statusToast.key}
+        role="status"
+        aria-live="polite"
+        className="no-print fixed bottom-5 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-2rem)] max-w-md bg-emerald-900 text-white border border-emerald-700 rounded-xl px-4 py-3 shadow-lg flex items-center gap-2.5 text-xs pointer-events-none"
+      >
+        <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" aria-hidden="true" />
+        <p className="font-semibold leading-snug">{statusToast.message}</p>
+      </div>
+    ) : null;
+
   if (mode === 'lookup') {
+    const lookupIds = new Set((lookupResults || []).map((r) => r.id));
+    const remainingSavedTickets = savedTickets.filter((b) => !lookupIds.has(b.id));
+
     return (
       <main className="max-w-4xl mx-auto px-4 sm:px-6 py-10 space-y-8">
-        <div>
+        <div className="no-print">
           <h1 className="font-display text-3xl font-bold text-slate-900 tracking-tight">
-            টিকেট ও বুকিং স্ট্যাটাস যাচাই
+            আমার টিকিট ও স্ট্যাটাস যাচাই (My Tickets)
           </h1>
           <p className="mt-2 text-sm text-slate-600 max-w-xl">
-            আপনার মোবাইল নম্বর অথবা বুকিং রেফারেন্স কোড দিয়ে কাউন্টার অপারেটরের অনুমোদন, আসনের অবস্থা ও অনলাইন টিকিট ডাউনলোড করুন।
+            আপনার সংরক্ষিত টিকিট যেকোনো সময় এখানে সরাসরি দেখুন অথবা মোবাইল নম্বর ও বুকিং আইডি দিয়ে খুঁজে ডাউনলোড, শেয়ার ও প্রিন্ট করুন।
           </p>
         </div>
 
         <form
           onSubmit={handleLookupSubmit}
-          className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row gap-3"
+          className="no-print bg-white border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row gap-3"
         >
           <div className="relative flex-1">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" aria-hidden="true" />
@@ -668,14 +775,14 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
         </form>
 
         {lookupError && (
-          <div className="p-4 rounded-xl border border-rose-200 bg-rose-50 text-sm text-rose-700">
+          <div className="no-print p-4 rounded-xl border border-rose-200 bg-rose-50 text-sm text-rose-700">
             {lookupError}
           </div>
         )}
 
         {lookupResults !== null && (
           <section className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="no-print flex items-center justify-between">
               <h2 className="font-display text-lg font-bold text-slate-900">অনুসন্ধানের ফলাফল</h2>
               <button
                 type="button"
@@ -686,7 +793,7 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
               </button>
             </div>
             {lookupResults.length === 0 ? (
-              <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
+              <div className="no-print bg-white border border-slate-200 rounded-xl p-8 text-center">
                 <p className="text-sm font-medium text-slate-900">
                   «{lookupQuery}» এর সাথে কোনো বুকিং পাওয়া যায়নি
                 </p>
@@ -695,13 +802,38 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
                 </p>
               </div>
             ) : (
-              <div className="space-y-4">{lookupResults.map(renderBookingCard)}</div>
+              <div className="space-y-5">{lookupResults.map(renderBookingCard)}</div>
             )}
           </section>
         )}
 
-        {lookupResults === null && (
-          <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
+        {remainingSavedTickets.length > 0 && (
+          <section className="space-y-4" aria-labelledby="my-tickets-heading">
+            <div className="no-print flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 id="my-tickets-heading" className="font-display text-lg font-bold text-slate-900">
+                  আমার সংরক্ষিত টিকিটসমূহ (My Tickets)
+                </h2>
+                <p className="text-xs text-slate-500">
+                  ডাউনলোড ছাড়াই যেকোনো সময় এখান থেকে সরাসরি স্ক্রিনে টিকিট দেখাতে পারবেন।
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={syncingSavedTickets}
+                onClick={() => void syncSavedTickets(true)}
+                className="min-h-[40px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-60 rounded-lg inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingSavedTickets ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span>{syncingSavedTickets ? 'আপডেট হচ্ছে...' : 'স্ট্যাটাস আপডেট'}</span>
+              </button>
+            </div>
+            <div className="space-y-5">{remainingSavedTickets.map(renderBookingCard)}</div>
+          </section>
+        )}
+
+        {lookupResults === null && savedTickets.length === 0 && (
+          <div className="no-print bg-white border border-slate-200 rounded-xl p-8 text-center">
             <Ticket className="w-8 h-8 text-slate-400 mx-auto mb-3" aria-hidden="true" />
             <h2 className="font-display text-base font-semibold text-slate-900">
               তাৎক্ষণিক বুকিং যাচাই ও টিকিট ডাউনলোড
@@ -738,6 +870,8 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
             fallbackCounterPhone={getCounterPhoneForBooking(slipBooking)}
           />
         )}
+
+        {renderFloatingToast()}
       </main>
     );
   }
@@ -826,10 +960,10 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
               </span>
               <div className="min-w-0">
                 <span className="block font-display text-sm sm:text-base font-bold text-slate-900">
-                  টিকিট যাচাই
+                  আমার টিকিট ও যাচাই (My Tickets)
                 </span>
                 <span className="block text-xs text-slate-500 truncate">
-                  মোবাইল নম্বর বা বুকিং আইডি দিয়ে স্ট্যাটাস দেখুন ও ডাউনলোড করুন
+                  সংরক্ষিত টিকিট দেখুন, ডাউনলোড বা শেয়ার করুন এবং স্ট্যাটাস যাচাই করুন
                 </span>
               </div>
             </div>
@@ -1326,14 +1460,14 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
       {/* Visual Seat Selection, Passenger Details, Payment & Downloadable Online Ticket Modal */}
       {bookingModalOpen && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="print-modal-shell fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="seat-modal-title"
         >
-          <div className="bg-white w-full sm:max-w-4xl max-h-[92vh] rounded-t-2xl sm:rounded-2xl border border-slate-200 flex flex-col overflow-hidden">
+          <div className="print-modal-shell bg-white w-full sm:max-w-4xl max-h-[92vh] rounded-t-2xl sm:rounded-2xl border border-slate-200 flex flex-col overflow-hidden">
             {/* Modal Header */}
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4 shrink-0">
+            <div className="no-print px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4 shrink-0">
               <div className="min-w-0">
                 <h2 id="seat-modal-title" className="font-display text-lg font-bold text-slate-900 truncate">
                   {activeTrip
@@ -1361,7 +1495,7 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
             </div>
 
             {/* Modal Body */}
-            <div className="overflow-y-auto p-5 sm:p-6">
+            <div className="print-modal-shell overflow-y-auto p-5 sm:p-6">
               {!activeTrip ? (
                 <div className="max-w-md mx-auto py-8 text-center space-y-4">
                   <Bus className="w-10 h-10 text-slate-400 mx-auto" aria-hidden="true" />
@@ -1415,7 +1549,7 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
                 return (
                 /* Digital Ticket Status & Approval-Gated Download View */
                 <div className={`${isApproved ? 'max-w-3xl' : 'max-w-lg'} mx-auto py-2 space-y-5`}>
-                  <div className="flex items-start gap-3">
+                  <div className="no-print flex items-start gap-3">
                     {isApproved ? (
                       <CheckCircle2 className="w-7 h-7 text-emerald-600 shrink-0 mt-0.5" />
                     ) : (
@@ -1431,7 +1565,7 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
                       </h3>
                       <p className="text-sm text-slate-600 mt-1">
                         {isApproved
-                          ? 'কাউন্টার থেকে পেমেন্ট যাচাই সম্পন্ন হয়েছে। নিচে থেকে আপনার ২-পাশের ডিজিটাল ই-টিকিট সরাসরি ডাউনলোড করুন।'
+                          ? 'কাউন্টার থেকে পেমেন্ট যাচাই সম্পন্ন হয়েছে। নিচে থেকে টিকিট ডাউনলোড, শেয়ার অথবা প্রিন্ট / PDF করুন।'
                           : 'আপনার পেমেন্ট ও TrxID কাউন্টার মাস্টারের কাছে পাঠানো হয়েছে। কাউন্টার অনুমোদন করলেই টিকিট ডাউনলোড অপশন চালু হবে।'}
                       </p>
                     </div>
@@ -1522,38 +1656,71 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
                   )}
 
                   {isApproved ? (
-                    <div className="space-y-2.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleDirectTicketDownload(
-                            receiptBookingForCard,
-                            confirmedPaymentMeta
-                          )
-                        }
-                        className="w-full min-h-[48px] px-5 py-3 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-xl inline-flex items-center justify-center gap-2 transition-colors"
-                      >
-                        <Download className="w-4 h-4" aria-hidden="true" />
-                        <span>টিকিট ডাউনলোড করুন (Download Ticket)</span>
-                      </button>
+                    <div className="no-print space-y-2.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleDirectTicketDownload(
+                              receiptBookingForCard,
+                              confirmedPaymentMeta
+                            )
+                          }
+                          className="w-full min-h-[48px] px-5 py-3 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-xl inline-flex items-center justify-center gap-2 transition-colors"
+                        >
+                          <Download className="w-4 h-4" aria-hidden="true" />
+                          <span>টিকিট ডাউনলোড করুন (PNG)</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={sharingBookingId === receiptBookingForCard.id}
+                          onClick={() =>
+                            handleDirectTicketShare(
+                              receiptBookingForCard,
+                              confirmedPaymentMeta
+                            )
+                          }
+                          className="w-full min-h-[48px] px-5 py-3 text-sm font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 disabled:opacity-60 rounded-xl inline-flex items-center justify-center gap-2 transition-colors"
+                        >
+                          <Share2 className="w-4 h-4" aria-hidden="true" />
+                          <span>
+                            {sharingBookingId === receiptBookingForCard.id
+                              ? 'শেয়ার হচ্ছে...'
+                              : 'শেয়ার টিকিট (Share Ticket)'}
+                          </span>
+                        </button>
+                      </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <button
                           type="button"
-                          onClick={() => window.print()}
+                          onClick={() => printTicket(receiptBookingForCard.id)}
                           className="min-h-[44px] px-4 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg inline-flex items-center gap-1.5 transition-colors"
                         >
                           <Printer className="w-4 h-4" aria-hidden="true" />
-                          <span>প্রিন্ট করুন</span>
+                          <span>প্রিন্ট / PDF</span>
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={closeBookingModal}
-                          className="min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors ml-auto"
-                        >
-                          সম্পন্ন
-                        </button>
+                        <div className="flex items-center gap-2 ml-auto">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              closeBookingModal();
+                              setActivePanel('bookings');
+                            }}
+                            className="min-h-[44px] px-4 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors"
+                          >
+                            আমার টিকিট-এ দেখুন
+                          </button>
+                          <button
+                            type="button"
+                            onClick={closeBookingModal}
+                            className="min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors"
+                          >
+                            সম্পন্ন
+                          </button>
+                        </div>
                       </div>
                     </div>
                   ) : (
@@ -1857,18 +2024,7 @@ export function PassengerPortal({ mode }: { mode: 'book' | 'lookup' }) {
         </div>
       )}
 
-      {downloadToastKey > 0 && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-2rem)] max-w-md bg-emerald-900 text-white border border-emerald-700 rounded-xl px-4 py-3 shadow-lg flex items-center gap-2.5 text-xs pointer-events-none"
-        >
-          <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" aria-hidden="true" />
-          <p className="font-semibold leading-snug">
-            টিকিট ডাউনলোড হচ্ছে। ফোনের Gallery / Downloads ফোল্ডার চেক করুন।
-          </p>
-        </div>
-      )}
+      {renderFloatingToast()}
     </main>
   );
 }

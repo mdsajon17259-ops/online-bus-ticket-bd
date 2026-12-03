@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { CheckCircle2, DoorOpen, MapPin, ShieldCheck } from 'lucide-react';
 import {
   formatBanglaDateTime,
@@ -47,11 +47,14 @@ export function ConfirmedETicketCard({
   );
 
   const isConfirmed = booking.status === 'confirmed';
+  const cardRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (isConfirmed) {
-      void prewarmTicketExport(booking, organizationName, paymentMeta);
-    }
+    if (!isConfirmed) return;
+    const raf = window.requestAnimationFrame(() => {
+      void prewarmTicketExport(booking, organizationName, paymentMeta, cardRef.current);
+    });
+    return () => window.cancelAnimationFrame(raf);
   }, [isConfirmed, booking, organizationName, paymentMeta]);
   const statusLabel = isConfirmed
     ? 'অনুমোদিত / Confirmed'
@@ -99,7 +102,9 @@ export function ConfirmedETicketCard({
 
   return (
     <article
-      className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm text-left"
+      ref={cardRef}
+      data-print-ticket-id={booking.id}
+      className="printable-ticket-card bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm text-left"
       aria-label={`ই-টিকিট ${shortId}`}
     >
       {/* Top Ticket Header Bar */}
@@ -328,6 +333,15 @@ export function ConfirmedETicketCard({
           {/* Verification Seal */}
           <p className="text-[10px] font-bold tracking-wider uppercase text-center text-slate-500 tabular-nums">
             DESH TRAVELS • VERIFIED E-TICKET · {shortId}
+          </p>
+        </div>
+      </div>
+
+      {/* Print / PNG-Export Only Boarding Reminder Banner (hidden on live screen) */}
+      <div className="print-only-boarding-notice hidden print:block px-4 sm:px-5 pb-4 bg-white">
+        <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-2.5 text-center">
+          <p className="text-xs font-bold text-red-700 leading-relaxed">
+            যাত্রীগণ অনুগ্রহ করে গাড়িতে উঠার আগে এই অনলাইন টিকিটটি কাউন্টারে দেখিয়ে আপনাদের আসল টিকিট সংগ্রহ করুন।
           </p>
         </div>
       </div>

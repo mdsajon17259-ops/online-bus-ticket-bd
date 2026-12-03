@@ -1,7 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Check, CheckCircle2, Clock, Download, Phone, Printer, Ticket, X } from 'lucide-react';
+import { Check, CheckCircle2, Clock, Download, Phone, Printer, Share2, Ticket, X } from 'lucide-react';
 import { formatBanglaDateTime, formatBanglaNumber, formatBDT, formatShortTicketId } from '../lib/format';
-import { downloadTicketPng, getTicketPaymentMeta } from '../lib/ticketDownload';
+import {
+  downloadTicketPng,
+  getTicketPaymentMeta,
+  printTicket,
+  shareTicket,
+} from '../lib/ticketDownload';
 import type { Booking } from '../types';
 import { ConfirmedETicketCard } from './ConfirmedETicketCard';
 import { StatusBadge } from './StatusBadge';
@@ -42,35 +47,52 @@ export function TicketSlipModal({
   const telHref = `tel:${counterPhone.replace(/[^0-9+]/g, '') || counterPhone}`;
   const canDownload = !hideDownloadWhenPending || booking.status === 'confirmed';
   const isConfirmed = booking.status === 'confirmed';
-  const [downloadToastVisible, setDownloadToastVisible] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string>('');
+  const [sharing, setSharing] = useState(false);
 
   useEffect(() => {
-    if (!downloadToastVisible) return;
-    const timer = window.setTimeout(() => setDownloadToastVisible(false), 4500);
+    if (!statusMessage) return;
+    const timer = window.setTimeout(() => setStatusMessage(''), 4500);
     return () => window.clearTimeout(timer);
-  }, [downloadToastVisible]);
+  }, [statusMessage]);
 
   const handleDownloadTicket = () => {
     const started = downloadTicketPng(booking, organizationName, paymentMeta);
     if (started) {
-      setDownloadToastVisible(true);
+      setStatusMessage('টিকিট ডাউনলোড শুরু হয়েছে — টিকিট গ্যালারি বা ডাউনলোড ফোল্ডারে সেভ হবে।');
+    }
+  };
+
+  const handleShareTicket = async () => {
+    if (sharing) return;
+    setSharing(true);
+    setStatusMessage('শেয়ার মেনু খোলা হচ্ছে...');
+    try {
+      const result = await shareTicket(booking, organizationName, paymentMeta);
+      if (result.status === 'cancelled') {
+        setStatusMessage('');
+      } else if (result.message) {
+        setStatusMessage(result.message);
+      }
+    } finally {
+      setSharing(false);
     }
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="print-modal-shell fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="ticket-slip-title"
     >
       <div
-        className={`bg-white w-full ${
+        className={`print-modal-shell bg-white w-full ${
           isConfirmed ? 'sm:max-w-3xl' : 'sm:max-w-lg'
         } max-h-[92vh] rounded-t-2xl sm:rounded-2xl border border-slate-200 flex flex-col overflow-hidden`}
       >
         {/* Header */}
-        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
+        <div className="no-print px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="w-9 h-9 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
               <Ticket className="w-4 h-4" aria-hidden="true" />
@@ -93,7 +115,7 @@ export function TicketSlipModal({
         </div>
 
         {/* Printable Ticket Body */}
-        <div className="p-4 sm:p-5 overflow-y-auto space-y-4 bg-slate-50/70">
+        <div className="print-modal-shell p-4 sm:p-5 overflow-y-auto space-y-4 bg-slate-50/70">
           {isConfirmed ? (
             <ConfirmedETicketCard
               booking={booking}
@@ -216,22 +238,22 @@ export function TicketSlipModal({
               </a>
             </div>
           )}
-          {downloadToastVisible && (
+          {statusMessage && (
             <div
               role="status"
               aria-live="polite"
-              className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 flex items-start gap-2.5 text-xs text-emerald-900"
+              className="no-print bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 flex items-start gap-2.5 text-xs text-emerald-900"
             >
               <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
               <p className="font-semibold leading-relaxed">
-                টিকিট ডাউনলোড হচ্ছে। ফোনের Gallery / Downloads ফোল্ডার চেক করুন।
+                {statusMessage}
               </p>
             </div>
           )}
         </div>
 
         {/* Footer Actions */}
-        <div className="px-5 py-4 border-t border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="no-print px-5 py-4 border-t border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex flex-wrap items-center gap-2">
             {onConfirm && booking.status !== 'confirmed' && (
               <button
@@ -263,18 +285,27 @@ export function TicketSlipModal({
                 <button
                   type="button"
                   onClick={handleDownloadTicket}
-                  className="min-h-[44px] px-4 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg inline-flex items-center gap-1.5"
+                  className="min-h-[44px] px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg inline-flex items-center gap-1.5"
                 >
                   <Download className="w-4 h-4" aria-hidden="true" />
-                  <span>টিকিট ডাউনলোড করুন (Download Ticket)</span>
+                  <span>টিকিট ডাউনলোড করুন (PNG)</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => window.print()}
+                  disabled={sharing}
+                  onClick={handleShareTicket}
+                  className="min-h-[44px] px-4 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 disabled:opacity-60 rounded-lg inline-flex items-center gap-1.5"
+                >
+                  <Share2 className="w-4 h-4" aria-hidden="true" />
+                  <span>{sharing ? 'শেয়ার হচ্ছে...' : 'শেয়ার টিকিট (Share Ticket)'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => printTicket(booking.id)}
                   className="min-h-[44px] px-4 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg inline-flex items-center gap-1.5"
                 >
                   <Printer className="w-4 h-4" aria-hidden="true" />
-                  <span>প্রিন্ট</span>
+                  <span>প্রিন্ট / PDF</span>
                 </button>
               </>
             )}

@@ -10,7 +10,7 @@ export function GlobalHeader() {
 
   const navItems: Array<{ id: ActivePanel; label: string }> = [
     { id: 'passenger', label: 'টিকেট বুকিং' },
-    { id: 'bookings', label: 'টিকেট যাচাই' },
+    { id: 'bookings', label: 'আমার টিকিট' },
   ];
 
   const handleNavigate = (panel: ActivePanel) => {

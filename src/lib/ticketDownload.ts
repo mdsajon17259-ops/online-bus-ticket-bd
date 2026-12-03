@@ -1,3 +1,4 @@
+import html2canvas from 'html2canvas';
 import { buildApiCandidateUrls } from './api';
 import {
   formatBanglaDateTime,
@@ -135,9 +136,24 @@ function drawSteeringWheelIcon(ctx: CanvasRenderingContext2D, cx: number, cy: nu
   ctx.restore();
 }
 
+interface MedianShareBridge {
+  downloadFile?: (opts: { url: string; filename?: string; open?: boolean }) => unknown;
+  downloadImage?: (opts: { url: string; filename?: string }) => unknown;
+  sharePage?: (opts: { url?: string; text?: string }) => unknown;
+}
+
+interface MedianBridge {
+  share?: MedianShareBridge;
+}
+
+function getMedianBridge(): MedianBridge | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { median?: MedianBridge; gonative?: MedianBridge };
+  return w.median || w.gonative || null;
+}
+
 interface PreparedTicketExport {
   httpUrl: string | null;
-  blobUrl: string | null;
   dataUrl: string;
   filename: string;
   expiresAt: number;
@@ -163,26 +179,13 @@ function getTicketCacheKey(
   ].join('|');
 }
 
-function getTicketFilename(booking: Booking): string {
+export function getTicketFilename(booking: Booking): string {
   const shortTicketId = formatShortTicketId(booking.id);
-  const cleanId = shortTicketId.replace('#', '').toLowerCase();
-  return `desh-travels-ticket-${cleanId}.png`;
+  const cleanPnr = shortTicketId.replace(/[^a-zA-Z0-9-]/g, '').toUpperCase() || 'E-TICKET';
+  return `Ticket-${cleanPnr}.png`;
 }
 
-function isLikelyWebView(): boolean {
-  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
-  const ua = navigator.userAgent || '';
-  const isHttp =
-    window.location.protocol === 'http:' || window.location.protocol === 'https:';
-  return (
-    !isHttp ||
-    /; wv\)/i.test(ua) ||
-    /\bWebView\b/i.test(ua) ||
-    (/Android/i.test(ua) && /Version\/\d/i.test(ua))
-  );
-}
-
-function clickDownloadAnchor(href: string, filename: string, revokeAfter = false): void {
+function clickDownloadAnchor(href: string, filename: string): void {
   const link = document.createElement('a');
   link.href = href;
   link.download = filename;
@@ -191,8 +194,175 @@ function clickDownloadAnchor(href: string, filename: string, revokeAfter = false
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  if (revokeAfter) {
-    window.setTimeout(() => URL.revokeObjectURL(href), 20000);
+}
+
+function triggerMedianBridgeDownload(url: string, filename: string): boolean {
+  const median = getMedianBridge();
+  if (!median) return false;
+  try {
+    if (typeof median.share?.downloadFile === 'function') {
+      void Promise.resolve(median.share.downloadFile({ url, filename, open: false })).catch(() => {});
+      return true;
+    }
+    if (typeof median.share?.downloadImage === 'function') {
+      void Promise.resolve(median.share.downloadImage({ url, filename })).catch(() => {});
+      return true;
+    }
+  } catch {
+    // Ignore Median bridge errors cleanly without polluting console
+  }
+  return false;
+}
+
+function normalizeCssColorsForHtml2Canvas(clonedDoc: Document): void {
+  if (typeof document === 'undefined') return;
+  const probeCanvas = document.createElement('canvas');
+  probeCanvas.width = 1;
+  probeCanvas.height = 1;
+  const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
+  if (!probeCtx) return;
+
+  const toRgba = (colorExpr: string): string => {
+    try {
+      probeCtx.clearRect(0, 0, 1, 1);
+      probeCtx.fillStyle = '#000000';
+      probeCtx.fillStyle = colorExpr;
+      const normalized = probeCtx.fillStyle;
+      if (
+        typeof normalized === 'string' &&
+        (normalized.startsWith('#') || normalized.startsWith('rgb'))
+      ) {
+        return normalized;
+      }
+      probeCtx.fillRect(0, 0, 1, 1);
+      const data = probeCtx.getImageData(0, 0, 1, 1).data;
+      const alpha = Math.round((data[3] / 255) * 1000) / 1000;
+      return alpha >= 1
+        ? `rgb(${data[0]}, ${data[1]}, ${data[2]})`
+        : `rgba(${data[0]}, ${data[1]}, ${data[2]}, ${alpha})`;
+    } catch {
+      return 'rgb(15, 23, 42)';
+    }
+  };
+
+  const replaceUnsupportedFunctions = (cssText: string): string =>
+    cssText
+      .replace(/oklch\([^()]*\)/gi, (m) => toRgba(m))
+      .replace(/oklab\([^()]*\)/gi, (m) => toRgba(m))
+      .replace(/color-mix\((?:[^()]+|\([^()]*\))*\)/gi, 'rgba(59, 130, 246, 0.35)');
+
+  // Inline & sanitize same-origin <link rel="stylesheet"> sheets (used in Vite production builds)
+  const linkNodes = Array.from(clonedDoc.querySelectorAll('link[rel="stylesheet"]'));
+  for (const linkEl of linkNodes) {
+    try {
+      const sheet = (linkEl as HTMLLinkElement).sheet;
+      if (!sheet) continue;
+      const rules = Array.from(sheet.cssRules || []);
+      const combined = rules.map((r) => r.cssText).join('\n');
+      if (/oklch|oklab|color-mix/i.test(combined)) {
+        const replacementStyle = clonedDoc.createElement('style');
+        replacementStyle.textContent = replaceUnsupportedFunctions(combined);
+        linkEl.parentNode?.insertBefore(replacementStyle, linkEl);
+        linkEl.remove();
+      }
+    } catch {
+      // Ignore cross-origin stylesheets safely
+    }
+  }
+
+  const styleNodes = Array.from(clonedDoc.querySelectorAll('style'));
+  for (const styleEl of styleNodes) {
+    const raw = styleEl.textContent || '';
+    if (/oklch|oklab|color-mix/i.test(raw)) {
+      styleEl.textContent = replaceUnsupportedFunctions(raw);
+    }
+  }
+}
+
+function isAndroidWebView(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /; wv\)/i.test(ua) || (/\bAndroid\b/i.test(ua) && /\bVersion\/\d/i.test(ua));
+}
+
+function findTicketCardElement(bookingId: string): HTMLElement | null {
+  if (typeof document === 'undefined') return null;
+  const el = document.querySelector(`[data-print-ticket-id="${bookingId}"]`);
+  return el instanceof HTMLElement ? el : null;
+}
+
+async function captureTicketWithHtml2Canvas(
+  sourceElement: HTMLElement
+): Promise<string | null> {
+  try {
+    const canvas = await html2canvas(sourceElement, {
+      scale: 2,
+      useCORS: true,
+      allowTaint: false,
+      backgroundColor: '#f1f5f9',
+      logging: false,
+      onclone: (clonedDoc, clonedEl) => {
+        normalizeCssColorsForHtml2Canvas(clonedDoc);
+        clonedEl.style.padding = '14px';
+        clonedEl.style.backgroundColor = '#f1f5f9';
+        clonedEl.style.borderRadius = '20px';
+
+        // Reveal export-only boarding notice banner in the exported PNG
+        const hiddenPrintBanner = clonedEl.querySelector('.print-only-boarding-notice');
+        if (hiddenPrintBanner instanceof HTMLElement) {
+          hiddenPrintBanner.style.display = 'block';
+        }
+      },
+    });
+    const dataUrl = canvas.toDataURL('image/png');
+    if (dataUrl.startsWith('data:image/png;base64,') && dataUrl.length > 5000) {
+      return dataUrl;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function dataUrlToPngFile(dataUrl: string, filename: string): File | null {
+  try {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx === -1) return null;
+    const base64 = dataUrl.slice(commaIdx + 1);
+    const binary = window.atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new File([bytes], filename, { type: 'image/png' });
+  } catch {
+    return null;
+  }
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand below
+  }
+
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
   }
 }
 
@@ -234,7 +404,7 @@ async function resolveHttpAttachmentDownloadUrl(
         return new URL(data.downloadPath, base).toString();
       }
     } catch {
-      // Try next candidate URL or fall back to local blob download
+      // Try next candidate URL
     }
   }
 
@@ -745,10 +915,27 @@ function renderTicketCanvas(
   return canvas;
 }
 
+async function generateTicketPngDataUrl(
+  booking: Booking,
+  organizationName: string,
+  paymentMeta?: TicketPaymentMeta | null,
+  ticketElement?: HTMLElement | null
+): Promise<string | null> {
+  const targetEl = ticketElement || findTicketCardElement(booking.id);
+  if (targetEl) {
+    const captured = await captureTicketWithHtml2Canvas(targetEl);
+    if (captured) return captured;
+  }
+
+  const canvas = renderTicketCanvas(booking, organizationName, paymentMeta);
+  return canvas ? canvas.toDataURL('image/png') : null;
+}
+
 export function prewarmTicketExport(
   booking: Booking,
   organizationName: string,
-  paymentMeta?: TicketPaymentMeta | null
+  paymentMeta?: TicketPaymentMeta | null,
+  ticketElement?: HTMLElement | null
 ): Promise<PreparedTicketExport | null> {
   if (typeof document === 'undefined' || booking.status !== 'confirmed') {
     return Promise.resolve(null);
@@ -772,33 +959,19 @@ export function prewarmTicketExport(
         ]);
       }
 
-      const canvas = renderTicketCanvas(booking, organizationName, paymentMeta);
-      if (!canvas) return null;
+      const dataUrl = await generateTicketPngDataUrl(
+        booking,
+        organizationName,
+        paymentMeta,
+        ticketElement
+      );
+      if (!dataUrl || !dataUrl.startsWith('data:image/png;base64,')) return null;
 
       const filename = getTicketFilename(booking);
-      const dataUrl = canvas.toDataURL('image/png');
-
-      let blobUrl: string | null = null;
-      if (typeof canvas.toBlob === 'function') {
-        const blob = await new Promise<Blob | null>((resolve) => {
-          try {
-            canvas.toBlob((res) => resolve(res), 'image/png');
-          } catch {
-            resolve(null);
-          }
-        });
-        if (blob) {
-          blobUrl = URL.createObjectURL(blob);
-        }
-      }
-
-      const httpUrl = dataUrl.startsWith('data:image/png;base64,')
-        ? await resolveHttpAttachmentDownloadUrl(dataUrl, filename)
-        : null;
+      const httpUrl = await resolveHttpAttachmentDownloadUrl(dataUrl, filename);
 
       const prepared: PreparedTicketExport = {
         httpUrl,
-        blobUrl,
         dataUrl,
         filename,
         expiresAt: Date.now() + 25 * 60 * 1000,
@@ -819,66 +992,249 @@ export function prewarmTicketExport(
 export function downloadTicketPng(
   booking: Booking,
   organizationName: string,
-  paymentMeta?: TicketPaymentMeta | null
+  paymentMeta?: TicketPaymentMeta | null,
+  ticketElement?: HTMLElement | null
 ): boolean {
   const key = getTicketCacheKey(booking, organizationName, paymentMeta);
   const filename = getTicketFilename(booking);
   const cached = preparedTicketExports.get(key);
+  const median = getMedianBridge();
+  const inAndroidWv = isAndroidWebView();
 
-  // 1. Instant 0ms synchronous download if already pre-warmed (works seamlessly in Android WebView & all browsers)
   if (cached && Date.now() < cached.expiresAt) {
-    if (cached.httpUrl) {
-      clickDownloadAnchor(cached.httpUrl, cached.filename, false);
-      return true;
-    }
-    if (!isLikelyWebView() && cached.blobUrl) {
-      clickDownloadAnchor(cached.blobUrl, cached.filename, false);
-      return true;
-    }
-  }
-
-  // 2. Standard browsers when tapped before pre-warm completes: immediate synchronous blob/data download
-  if (!isLikelyWebView()) {
-    const canvas = renderTicketCanvas(booking, organizationName, paymentMeta);
-    if (!canvas) {
-      window.print();
-      return false;
-    }
-
-    if (typeof canvas.toBlob === 'function') {
-      canvas.toBlob((blob) => {
-        if (blob) {
-          const objectUrl = URL.createObjectURL(blob);
-          clickDownloadAnchor(objectUrl, filename, true);
-        } else {
-          clickDownloadAnchor(canvas.toDataURL('image/png'), filename, false);
-        }
-      }, 'image/png');
+    // 1. Standard browser/WebView data:image/png;base64 download (never blob:)
+    if (median) {
+      try {
+        clickDownloadAnchor(cached.dataUrl, cached.filename);
+      } catch {
+        // Continue safely
+      }
+      triggerMedianBridgeDownload(cached.httpUrl || cached.dataUrl, cached.filename);
+    } else if (inAndroidWv && cached.httpUrl) {
+      // Generic Android WebView wrappers rely on HTTP Content-Disposition attachments
+      clickDownloadAnchor(cached.httpUrl, cached.filename);
     } else {
-      clickDownloadAnchor(canvas.toDataURL('image/png'), filename, false);
+      clickDownloadAnchor(cached.dataUrl, cached.filename);
     }
-
-    // Background-warm HTTP URL for any repeat click
-    void prewarmTicketExport(booking, organizationName, paymentMeta);
     return true;
   }
 
-  // 3. Android WebView tapped before pre-warm completed: finish pre-warm & trigger HTTP attachment URL
-  // (Falls back to blob/data URL if offline, NEVER invokes navigator.share)
-  void prewarmTicketExport(booking, organizationName, paymentMeta).then((prepared) => {
-    if (prepared?.httpUrl) {
-      clickDownloadAnchor(prepared.httpUrl, prepared.filename, false);
-    } else if (prepared?.blobUrl) {
-      clickDownloadAnchor(prepared.blobUrl, prepared.filename, false);
-    } else if (prepared?.dataUrl) {
-      clickDownloadAnchor(prepared.dataUrl, prepared.filename, false);
-    } else {
-      const canvas = renderTicketCanvas(booking, organizationName, paymentMeta);
-      if (canvas) {
-        clickDownloadAnchor(canvas.toDataURL('image/png'), filename, false);
+  // Synchronous HTML5 Canvas fallback if tapped before pre-warm finished
+  const canvas = renderTicketCanvas(booking, organizationName, paymentMeta);
+  if (canvas) {
+    const dataUrl = canvas.toDataURL('image/png');
+    if (median) {
+      try {
+        clickDownloadAnchor(dataUrl, filename);
+      } catch {
+        // Continue safely
       }
+      void resolveHttpAttachmentDownloadUrl(dataUrl, filename).then((httpUrl) => {
+        triggerMedianBridgeDownload(httpUrl || dataUrl, filename);
+      });
+    } else if (inAndroidWv) {
+      void resolveHttpAttachmentDownloadUrl(dataUrl, filename).then((httpUrl) => {
+        clickDownloadAnchor(httpUrl || dataUrl, filename);
+      });
+    } else {
+      clickDownloadAnchor(dataUrl, filename);
     }
-  });
+  } else if (ticketElement || findTicketCardElement(booking.id)) {
+    void prewarmTicketExport(booking, organizationName, paymentMeta, ticketElement).then(
+      (prepared) => {
+        if (!prepared) return;
+        if (median) {
+          try {
+            clickDownloadAnchor(prepared.dataUrl, prepared.filename);
+          } catch {
+            // Ignore anchor fallback errors
+          }
+          triggerMedianBridgeDownload(prepared.httpUrl || prepared.dataUrl, prepared.filename);
+        } else if (inAndroidWv && prepared.httpUrl) {
+          clickDownloadAnchor(prepared.httpUrl, prepared.filename);
+        } else {
+          clickDownloadAnchor(prepared.dataUrl, prepared.filename);
+        }
+      }
+    );
+  }
 
+  // Background-warm html2canvas + HTTP export URL for future taps/shares
+  void prewarmTicketExport(booking, organizationName, paymentMeta, ticketElement);
   return true;
 }
+
+export function buildTicketShareText(
+  booking: Booking,
+  organizationName: string,
+  paymentMeta?: TicketPaymentMeta | null
+): string {
+  const shortId = formatShortTicketId(booking.id);
+  const tripDt = booking.trip ? formatBanglaDateTime(booking.trip.departure_time) : null;
+  const storedMeta = paymentMeta ?? getTicketPaymentMeta(booking.id);
+  const method = booking.payment_method || storedMeta?.method || '';
+  const trx = booking.trx_id || storedMeta?.reference || '';
+
+  const lines = [
+    `${organizationName || 'দেশ ভ্রমণ / Desh Travels'} — ই-টিকিট`,
+    `টিকিট / PNR: ${shortId}`,
+    booking.trip
+      ? `রুট: ${booking.trip.route_from} → ${booking.trip.route_to}`
+      : '',
+    booking.trip
+      ? `কাউন্টার: ${booking.trip.counter_name} (${booking.trip.bus_type})`
+      : '',
+    tripDt ? `যাত্রার সময়: ${tripDt.date} · ${tripDt.time}` : '',
+    `যাত্রী: ${booking.passenger_name} (${booking.phone})`,
+    `বোর্ডিং: ${booking.boarding_point || 'প্রধান কাউন্টার'}`,
+    `আসন: ${booking.selected_seats.join(', ')}`,
+    `মোট ভাড়া: ${formatBDT(booking.total_fare)}`,
+    method ? `পেমেন্ট: ${method}${trx ? ` (TrxID: ${trx})` : ''}` : '',
+    'যাত্রার আগে কাউন্টারে এই অনলাইন টিকিট দেখিয়ে আসল টিকিট সংগ্রহ করুন।',
+  ].filter(Boolean);
+
+  return lines.join('\n');
+}
+
+export interface ShareTicketResult {
+  ok: boolean;
+  status: 'shared' | 'copied' | 'cancelled' | 'error';
+  message: string;
+}
+
+export async function shareTicket(
+  booking: Booking,
+  organizationName: string,
+  paymentMeta?: TicketPaymentMeta | null,
+  ticketElement?: HTMLElement | null
+): Promise<ShareTicketResult> {
+  const key = getTicketCacheKey(booking, organizationName, paymentMeta);
+  const filename = getTicketFilename(booking);
+  const shortId = formatShortTicketId(booking.id);
+  const shareText = buildTicketShareText(booking, organizationName, paymentMeta);
+  const shareTitle = `${organizationName || 'দেশ ভ্রমণ'} টিকিট ${shortId}`;
+
+  let prepared = preparedTicketExports.get(key);
+  if (!prepared || Date.now() >= prepared.expiresAt) {
+    prepared = (await prewarmTicketExport(
+      booking,
+      organizationName,
+      paymentMeta,
+      ticketElement
+    )) ?? undefined;
+  }
+
+  const dataUrl =
+    prepared?.dataUrl ||
+    (await generateTicketPngDataUrl(booking, organizationName, paymentMeta, ticketElement));
+  const pngFile = dataUrl ? dataUrlToPngFile(dataUrl, filename) : null;
+
+  // 1. Web Share API (with PNG file if supported, otherwise shareable text)
+  if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+    if (pngFile) {
+      let canShareFiles = false;
+      try {
+        canShareFiles =
+          typeof navigator.canShare === 'function' &&
+          navigator.canShare({ files: [pngFile] });
+      } catch {
+        canShareFiles = false;
+      }
+
+      if (canShareFiles) {
+        try {
+          await navigator.share({
+            files: [pngFile],
+            title: shareTitle,
+            text: shareText,
+          });
+          return {
+            ok: true,
+            status: 'shared',
+            message: 'শেয়ার মেনু খোলা হয়েছে।',
+          };
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') {
+            return { ok: false, status: 'cancelled', message: '' };
+          }
+          // Fall through to text share if file share is rejected on this WebView
+        }
+      }
+    }
+
+    try {
+      await navigator.share({
+        title: shareTitle,
+        text: shareText,
+      });
+      return {
+        ok: true,
+        status: 'shared',
+        message: 'শেয়ার মেনু খোলা হয়েছে।',
+      };
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        return { ok: false, status: 'cancelled', message: '' };
+      }
+    }
+  }
+
+  // 2. Median JS Bridge sharePage fallback if available
+  const median = getMedianBridge();
+  if (median && typeof median.share?.sharePage === 'function') {
+    try {
+      void Promise.resolve(
+        median.share.sharePage({
+          url: prepared?.httpUrl || window.location.href,
+          text: shareText,
+        })
+      ).catch(() => {});
+      return {
+        ok: true,
+        status: 'shared',
+        message: 'শেয়ার মেনু খোলা হয়েছে।',
+      };
+    } catch {
+      // Fall through to clipboard copy
+    }
+  }
+
+  // 3. Universal Clipboard Fallback (desktop or restricted WebViews)
+  const copied = await copyTextWithFallback(shareText);
+  if (copied) {
+    return {
+      ok: true,
+      status: 'copied',
+      message: 'টিকিটের তথ্য কপি হয়েছে — WhatsApp বা Messenger-এ শেয়ার করুন।',
+    };
+  }
+
+  return {
+    ok: false,
+    status: 'error',
+    message: 'এই ডিভাইসে সরাসরি শেয়ার চালু নেই।',
+  };
+}
+
+export function printTicket(bookingId: string): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const target = findTicketCardElement(bookingId);
+
+  const cleanup = () => {
+    document.body.classList.remove('printing-single-ticket');
+    if (target) {
+      target.classList.remove('print-active-ticket');
+    }
+    window.removeEventListener('afterprint', cleanup);
+  };
+
+  if (target) {
+    document.body.classList.add('printing-single-ticket');
+    target.classList.add('print-active-ticket');
+    window.addEventListener('afterprint', cleanup, { once: true });
+    window.setTimeout(cleanup, 3000);
+  }
+
+  window.print();
+}
+

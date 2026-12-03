@@ -45,7 +45,7 @@ function AppShell() {
               onClick={() => setActivePanel('bookings')}
               className="hover:text-slate-900 transition-colors"
             >
-              টিকেট যাচাই
+              আমার টিকিট
             </button>
             {!user && (
               <button
